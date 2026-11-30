@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine } from './audio';
 import { CausalityEngine } from './causality';
+import { GamepadManager, GamepadRumblePreset } from './gamepad';
 import { createEnemyRig, createHeroRig, EnemyRig, HeroRig } from './models';
 import {
   applyDamageToPlayer,
@@ -172,6 +173,10 @@ export class ShadowRealmEngine {
   private heldKeys = new Set<string>();
   private joystickX = 0;
   private joystickY = 0;
+  private gamepadMoveX = 0;
+  private gamepadMoveY = 0;
+  private gamepadSprint = false;
+  private gamepad: GamepadManager;
   private jumpBufferTimer = 0;
   private attackBufferTimer = 0;
 
@@ -184,6 +189,25 @@ export class ShadowRealmEngine {
     this.container = container;
     this.callbacks = callbacks;
     this.isSoftwareGl = detectSoftwareGl();
+
+    this.gamepad = new GamepadManager({
+      onConnected: (info) => {
+        const label = info.id.length > 36 ? `${info.id.slice(0, 33)}...` : info.id;
+        this.pushLog(
+          `Controller connected: ${label}${info.hasVibration ? ' (Rumble ready)' : ''}`,
+          'cyan',
+        );
+        this.gamepad.rumble('connect');
+        this.emitHudSnapshot();
+      },
+      onDisconnected: () => {
+        this.gamepadMoveX = 0;
+        this.gamepadMoveY = 0;
+        this.gamepadSprint = false;
+        this.pushLog('Controller disconnected.', 'neutral');
+        this.emitHudSnapshot();
+      },
+    });
 
     this.player = createInitialPlayer('Ascendant', initialClass);
     this.player.y = groundHeightAt(this.player.x, this.player.z);
@@ -603,10 +627,22 @@ export class ShadowRealmEngine {
       this.heldKeys.clear();
       this.joystickX = 0;
       this.joystickY = 0;
+      this.gamepadMoveX = 0;
+      this.gamepadMoveY = 0;
+      this.gamepadSprint = false;
       this.rmbDragging = false;
+      this.gamepad.stopRumble();
     }
     this.callbacks.onPhaseChange?.(next);
     this.emitHudSnapshot();
+  }
+
+  public getConnectedGamepadCount(): number {
+    return this.gamepad.getConnectedGamepads().length;
+  }
+
+  public triggerControllerRumble(preset: GamepadRumblePreset, intensityScale = 1): boolean {
+    return this.gamepad.rumble(preset, intensityScale);
   }
 
   public getPhase(): GamePhase {
@@ -632,6 +668,7 @@ export class ShadowRealmEngine {
     const cls = CLASS_DEFINITIONS[this.player.classId];
     this.player.powerCd = 5.5;
     this.sound.playPower();
+    this.gamepad.rumble('power');
     this.trauma = Math.min(1, this.trauma + 0.38);
 
     const stats = computeEffectiveStats(this.player, this.nfts);
@@ -687,6 +724,7 @@ export class ShadowRealmEngine {
     this.player.vx += fx * 22;
     this.player.vz += fz * 22;
     this.sound.playDash();
+    this.gamepad.rumble('dash');
     this.spawnBurst(this.player.x, this.player.y + 0.8, this.player.z, 0x93c5fd, 10, 5.5);
   }
 
@@ -697,6 +735,7 @@ export class ShadowRealmEngine {
     this.player.domainCd = getDomainCooldown(this.player.domainLevel);
     this.player.domainChaosAcc = 0;
     this.sound.playDomain();
+    this.gamepad.rumble('domain');
     this.trauma = Math.min(1, this.trauma + 0.45);
     this.showBanner(`INFINITE DEVOURING DOMAIN · LV.${this.player.domainLevel}`, 'violet');
     this.pushLog(
@@ -727,6 +766,7 @@ export class ShadowRealmEngine {
     this.nukeMesh.scale.setScalar(1);
     this.nukeMesh.visible = true;
     this.sound.playNuke();
+    this.gamepad.rumble('nuke');
     this.trauma = 1.0;
     this.hitstopTimer = 0.08;
 
@@ -919,6 +959,7 @@ export class ShadowRealmEngine {
     this.player.comboTimer = COMBO_WINDOW_SECONDS;
 
     this.sound.playHit(isCrit);
+    this.gamepad.rumble(isCrit ? 'crit' : 'hit');
     this.spawnBurst(enemy.x, enemy.y + 1.1, enemy.z, isCrit ? 0xf5a623 : 0xf43f5e, isCrit ? 14 : 7, 6.2);
     if (isCrit) {
       this.hitstopTimer = Math.max(this.hitstopTimer, 0.045);
@@ -1042,7 +1083,7 @@ export class ShadowRealmEngine {
     // Trailing damage ghost bar decays smoothly toward current HP
     p.trailingHp = THREE.MathUtils.damp(p.trailingHp, p.hp, 5.5, realDt);
 
-    // Camera-relative movement input (Keyboard WASD/Arrows + Virtual Joystick)
+    // Camera-relative movement input (Keyboard WASD/Arrows + Virtual Joystick + Gamepad)
     let inFwd = 0;
     let inRight = 0;
     if (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp')) inFwd += 1;
@@ -1050,14 +1091,16 @@ export class ShadowRealmEngine {
     if (this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight')) inRight += 1;
     if (this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft')) inRight -= 1;
 
-    inFwd += this.joystickY;
-    inRight += this.joystickX;
+    inFwd += this.joystickY + this.gamepadMoveY;
+    inRight += this.joystickX + this.gamepadMoveX;
 
     const inputMag = Math.hypot(inFwd, inRight);
     const moving = inputMag > 0.001;
     const analogScale = Math.min(1, inputMag);
     const wantsSprint =
-      (this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight')) && moving && p.stamina > 2;
+      (this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight') || this.gamepadSprint) &&
+      moving &&
+      p.stamina > 2;
     const speedMult = wantsSprint ? 1.55 : 1.0;
 
     if (wantsSprint) {
@@ -1486,13 +1529,18 @@ export class ShadowRealmEngine {
     this.spawnBurst(this.player.x, this.player.y + 1.1, this.player.z, 0xef4444, 12, 5.5);
 
     if (res.revived) {
+      this.gamepad.rumble('domain');
       this.showBanner('REVIVE TOKEN TRIGGERED · 50% HP RESTORED', 'gold');
       this.pushLog(`Revive Token saved you from ${sourceName}!`, 'gold');
       this.sound.playHeal();
     } else if (res.died) {
+      this.gamepad.rumble('death');
       this.sound.playDefeat();
       this.pushLog(`Defeated by ${sourceName}.`, 'red');
       this.defeatDelayTimer = 0.55;
+    } else {
+      const impactScale = Math.min(1.25, 0.72 + shake);
+      this.gamepad.rumble('damage', impactScale);
     }
     this.emitHudSnapshot();
   }
@@ -1769,12 +1817,68 @@ export class ShadowRealmEngine {
     }
   }
 
+  private pollGamepad(dt: number): void {
+    const gp = this.gamepad.poll();
+    if (!gp.connected) {
+      this.gamepadMoveX = 0;
+      this.gamepadMoveY = 0;
+      this.gamepadSprint = false;
+      return;
+    }
+
+    if (gp.pausePressed) {
+      if (this.phase === 'playing') {
+        this.setPhase('paused');
+        return;
+      }
+      if (this.phase === 'paused') {
+        this.setPhase('playing');
+        return;
+      }
+    }
+
+    if (gp.menuPressed && (this.phase === 'playing' || this.phase === 'paused')) {
+      this.callbacks.onToggleMenu?.();
+      return;
+    }
+
+    if (this.phase !== 'playing') {
+      this.gamepadMoveX = 0;
+      this.gamepadMoveY = 0;
+      this.gamepadSprint = false;
+      return;
+    }
+
+    this.gamepadMoveX = gp.moveX;
+    this.gamepadMoveY = gp.moveY;
+    this.gamepadSprint = gp.sprint;
+
+    // Right stick smooth camera orbit
+    if (gp.lookX !== 0 || gp.lookY !== 0) {
+      this.camYaw -= gp.lookX * 2.4 * dt;
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch + gp.lookY * 1.6 * dt, 0.12, 1.15);
+    }
+
+    if (gp.jumpPressed) this.jumpBufferTimer = 0.14;
+    if (gp.jumpReleased && this.player.vy > 0 && !this.player.flyMode) {
+      this.player.vy *= 0.48;
+    }
+    if (gp.attackPressed) this.triggerBasicAttack();
+    if (gp.powerPressed) this.triggerPowerAbility();
+    if (gp.healPressed) this.triggerHeal();
+    if (gp.dashPressed) this.triggerDash();
+    if (gp.domainPressed) this.triggerDomain();
+    if (gp.nukePressed) this.triggerNuke();
+  }
+
   private tick = () => {
     if (this.disposed) return;
     const now = performance.now();
     const rawDt = Math.max(0.001, (now - this.lastFrameTs) / 1000);
     this.lastFrameTs = now;
     const dt = Math.min(rawDt, 0.05);
+
+    this.pollGamepad(dt);
 
     if (this.bannerTimer > 0) this.bannerTimer = Math.max(0, this.bannerTimer - dt);
 
@@ -1832,6 +1936,7 @@ export class ShadowRealmEngine {
     clearTimeout(this.frameId);
     this.resizeObserver.disconnect();
     this.unbindEvents();
+    this.gamepad.dispose();
     this.disposables.forEach((d) => d.dispose());
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {

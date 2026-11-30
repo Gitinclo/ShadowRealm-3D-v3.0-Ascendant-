@@ -17,6 +17,7 @@ import {
   purchaseShopItem,
 } from './rules';
 import { CausalityContext, CausalityEffectCallbacks, CausalityEngine } from './causality';
+import { GamepadLike, GamepadManager, RUMBLE_PRESETS, triggerGamepadRumble } from './gamepad';
 import { computeJoystickVector } from './joystick';
 
 function makeNoopCallbacks(log: string[]): CausalityEffectCallbacks {
@@ -211,4 +212,119 @@ test('VirtualJoystick math applies deadzone, rescales analog magnitude, and clam
   assert.equal(safe.active, false);
   assert.equal(safe.x, 0);
   assert.equal(safe.y, 0);
+});
+
+test('GamepadManager detects controllers, polls edge-triggered inputs, and triggers priority-aware dual-rumble', () => {
+  let clockMs = 1000;
+  const playCalls: Array<{ type: string; duration: number; weakMagnitude: number; strongMagnitude: number }> = [];
+  let resetCalls = 0;
+  const events: string[] = [];
+
+  const buttons = Array.from({ length: 16 }, () => ({ pressed: false, value: 0 }));
+  let pad: GamepadLike | null = {
+    index: 0,
+    id: 'Xbox Wireless Controller (STANDARD GAMEPAD)',
+    connected: true,
+    mapping: 'standard',
+    axes: [0, 0, 0, 0],
+    buttons,
+    vibrationActuator: {
+      type: 'dual-rumble',
+      playEffect: (type, params) => {
+        playCalls.push({
+          type,
+          duration: params.duration,
+          weakMagnitude: params.weakMagnitude,
+          strongMagnitude: params.strongMagnitude,
+        });
+        return Promise.resolve('complete');
+      },
+      reset: () => {
+        resetCalls += 1;
+        return Promise.resolve('complete');
+      },
+    },
+  };
+
+  let currentPads: Array<GamepadLike | null> = [];
+  const manager = new GamepadManager(
+    {
+      onConnected: (info) => events.push(`connected:${info.index}:${info.hasVibration}`),
+      onDisconnected: (info) => events.push(`disconnected:${info.index}`),
+    },
+    {
+      getGamepads: () => currentPads,
+      eventTarget: null,
+      now: () => clockMs,
+    },
+  );
+
+  // Initially no controller connected
+  assert.equal(manager.isConnected(), false);
+  assert.equal(manager.rumble('damage'), false);
+
+  // Plug in controller and poll -> fires onConnected and reads left stick + Domain trigger (LT = btn 6)
+  currentPads = [pad];
+  pad.axes = [0.5, -1, 0, 0];
+  buttons[6] = { pressed: true, value: 1 };
+  const frame1 = manager.poll();
+  assert.equal(frame1.connected, true);
+  assert.deepEqual(events, ['connected:0:true']);
+  assert.ok(frame1.moveY > 0.5);
+  assert.equal(frame1.domainPressed, true);
+
+  // Holding LT on the next frame must NOT re-trigger edge-pressed Domain
+  const frame2 = manager.poll();
+  assert.equal(frame2.domainPressed, false);
+
+  // Triggering ultimate Nuke dispatches dual-rumble effect
+  assert.equal(manager.rumble('nuke'), true);
+  assert.equal(playCalls.length, 1);
+  assert.equal(playCalls[0].type, 'dual-rumble');
+  assert.equal(playCalls[0].duration, RUMBLE_PRESETS.nuke.duration);
+  assert.equal(playCalls[0].strongMagnitude, 1);
+
+  // Lower-priority 'hit' rumble must not interrupt active 'nuke' rumble
+  clockMs += 100;
+  assert.equal(manager.rumble('hit'), false);
+  assert.equal(playCalls.length, 1);
+
+  // Once nuke finishes, taking damage dispatches scaled 'damage' rumble
+  clockMs += 600;
+  assert.equal(manager.rumble('damage', 1.1), true);
+  assert.equal(playCalls.length, 2);
+  assert.equal(playCalls[1].duration, RUMBLE_PRESETS.damage.duration);
+
+  // Legacy hapticActuators.pulse fallback works when vibrationActuator is absent
+  const pulseCalls: Array<{ strength: number; duration: number }> = [];
+  const legacyPad: GamepadLike = {
+    index: 1,
+    id: 'Legacy Pad',
+    connected: true,
+    mapping: 'standard',
+    axes: [0, 0, 0, 0],
+    buttons,
+    hapticActuators: [
+      {
+        pulse: (value, duration) => {
+          pulseCalls.push({ strength: value, duration });
+          return Promise.resolve(true);
+        },
+      },
+    ],
+  };
+  assert.equal(triggerGamepadRumble(legacyPad, RUMBLE_PRESETS.domain), true);
+  assert.equal(pulseCalls.length, 1);
+  assert.equal(pulseCalls[0].duration, RUMBLE_PRESETS.domain.duration);
+
+  // Disconnecting controller fires onDisconnected and stopRumble resets actuator
+  manager.stopRumble();
+  assert.equal(resetCalls, 1);
+  pad = null;
+  currentPads = [];
+  const frame3 = manager.poll();
+  assert.equal(frame3.connected, false);
+  assert.deepEqual(events, ['connected:0:true', 'disconnected:0']);
+
+  manager.dispose();
 });
